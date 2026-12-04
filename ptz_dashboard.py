@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import fcntl
 
 from ptz_config import load_config, save_config, validate_camera
+from visca_ip import DEFAULT_TRANSPORT
 
 TOKEN_FILE = Path(os.environ.get("PTZPAD_TOKEN_FILE", "~/.config/ptzpad/token")).expanduser()
 STATE_FILE = Path(os.environ.get("PTZPAD_STATE", "/run/ptzpad/status.json")).expanduser()
@@ -45,6 +46,11 @@ def state():
     except Exception: return {"service": "offline", "stale": True}
 
 def probe(cam):
+    if cam["protocol"] == "visca-ip":
+        try:
+            return "reachable" if test_camera(cam, enforce_local=False).get("reachable") else "unreachable"
+        except OSError:
+            return "unreachable"
     if cam["protocol"] == "udp": return "indeterminate"
     try:
         with socket.create_connection((cam["host"], cam["port"]), .35): return "reachable"
@@ -113,6 +119,16 @@ def test_camera(cam, enforce_local=True):
     if enforce_local:
         require_local_camera(cam)
     started = time.monotonic()
+    if cam["protocol"] == "visca-ip":
+        response = DEFAULT_TRANSPORT.request(cam["host"], cam["port"], VISCA_VERSION, timeout=0.5, inquiry=True)
+        if not response:
+            raise socket.timeout("VISCA-IP version inquiry timed out")
+        result = {
+            "reachable": bool(response), "latency_ms": round((time.monotonic() - started) * 1000, 1),
+            "protocol": cam["protocol"], "response_hex": response.hex(), "version_supported": bool(response),
+        }
+        result.update(parse_visca_version(response))
+        return result
     sock_type = socket.SOCK_DGRAM if cam["protocol"] == "udp" else socket.SOCK_STREAM
     with socket.socket(socket.AF_INET, sock_type) as sock:
         sock.settimeout(0.5)
@@ -157,7 +173,7 @@ def validate_discovery_subnet(subnet, networks=None):
 def discover_network(subnet, protocol, port):
     global _last_scan
     network = validate_discovery_subnet(subnet)
-    if protocol not in ("tcp", "udp") or not 1 <= port <= 65535:
+    if protocol not in ("tcp", "udp", "visca-ip") or not 1 <= port <= 65535:
         raise ValueError("invalid protocol or port")
     if time.monotonic() - _last_scan < 5 or not _scan_lock.acquire(blocking=False):
         raise RuntimeError("scan already in progress")
@@ -226,7 +242,7 @@ pre{white-space:pre-wrap;max-height:380px;overflow:auto;background:#0b1020;paddi
 <section class="card"><h2>Cameras</h2><p class="muted">Add, reorder, test, and edit cameras. Tests send only the read-only VISCA version inquiry.</p><div id="cameras"></div>
 <div class="controls"><button id="addCamera">Add camera</button><button id="save">Save changes</button><button class="secondary" id="reload">Discard edits</button></div></section>
 <section class="card"><h2>Tuning</h2><p class="muted">Saved tuning values are editable below. Bridge live values are shown in the Bridge card and may differ briefly while settings reload.</p><div class="controls"><label>Saved maximum speed<input id="maxSpeed" type="number" min="1" max="24"></label><label>Saved deadzone<input id="deadzone" type="number" min="0" max="0.5" step="0.01"></label><label>Saved zoom speed<input id="zoomSpeed" type="number" min="0" max="7"></label><label>Use Y for zoom-speed increase (instead of RB)<input id="yButtonZoomSpeedUp" type="checkbox"></label><label>Stream Deck brightness<input id="deckBrightness" type="number" min="0" max="100"></label><label>Stream Deck enabled<input id="deckEnabled" type="checkbox"></label></div></section>
-<section class="card"><h2>Discover cameras</h2><p class="muted">Scans at most one private /24 using bounded VISCA inquiries. No motion commands are sent.</p><div class="controls"><label>Subnet<input id="discoverSubnet" placeholder="192.168.1.0/24"></label><label>Protocol<select id="discoverProtocol"><option>tcp</option><option>udp</option></select></label><label>Port<input id="discoverPort" type="number" value="5678"></label><button id="discover">Discover</button></div><div id="discoverResults"></div></section>
+<section class="card"><h2>Discover cameras</h2><p class="muted">Scans at most one private /24 using bounded VISCA inquiries. No motion commands are sent.</p><div class="controls"><label>Subnet<input id="discoverSubnet" placeholder="192.168.1.0/24"></label><label>Protocol<select id="discoverProtocol"><option>visca-ip</option><option>tcp</option><option>udp</option></select></label><label>Port<input id="discoverPort" type="number" value="52381"></label><button id="discover">Discover</button></div><div id="discoverResults"></div></section>
 <section class="card"><h2>Logs</h2><div class="controls"><label>Lines<br><input id="lines" type="number" min="1" max="500" value="100"></label>
 <label>Level<br><select id="level"><option value="">All</option><option>ERROR</option><option>WARNING</option><option>INFO</option></select></label>
 <label>Search<br><input id="search"></label><button id="logs">Refresh</button></div><pre id="log"></pre></section>
@@ -241,14 +257,14 @@ function text(tag,value,cls=''){const node=document.createElement(tag);node.text
 function field(label,key,value,type='text'){const wrap=document.createElement('label');wrap.textContent=label;const input=document.createElement('input');input.type=type;input.dataset.key=key;input.value=value??'';input.oninput=markDirty;wrap.append(input);return wrap}
 function cameraFromRow(row){const get=key=>row.querySelector('[data-key="'+key+'"]').value;return{name:get('name'),model:get('model'),host:get('host'),protocol:get('protocol'),port:Number(get('port'))}}
 function cameraRow(camera){const row=document.createElement('div');row.className='camera';row.append(field('Name','name',camera.name),field('Model','model',camera.model),field('IP / host','host',camera.host));
-const protocol=document.createElement('select');protocol.dataset.key='protocol';for(const value of ['tcp','udp']){const option=document.createElement('option');option.value=value;option.textContent=value.toUpperCase();protocol.append(option)}protocol.value=camera.protocol||'tcp';protocol.onchange=markDirty;const protocolLabel=document.createElement('label');protocolLabel.textContent='Protocol';protocolLabel.append(protocol);row.append(protocolLabel,field('Port','port',camera.port||5678,'number'));
+const protocol=document.createElement('select');protocol.dataset.key='protocol';for(const value of ['visca-ip','tcp','udp']){const option=document.createElement('option');option.value=value;option.textContent=value.toUpperCase();protocol.append(option)}protocol.value=camera.protocol||'tcp';protocol.onchange=()=>{const port=row.querySelector('[data-key="port"]');const defaults=[52381,1259,5678];if(!port.value||defaults.includes(Number(port.value)))port.value=protocol.value==='visca-ip'?52381:protocol.value==='udp'?1259:5678;markDirty()};const protocolLabel=document.createElement('label');protocolLabel.textContent='Protocol';protocolLabel.append(protocol);row.append(protocolLabel,field('Port','port',camera.port|| (camera.protocol==='visca-ip'?52381:camera.protocol==='udp'?1259:5678),'number'));
 const actions=document.createElement('div');actions.className='actions controls';const health=text('span','Status unknown','health muted');const result=text('span','Not tested','result muted');
 function button(label,action,cls='secondary'){const node=document.createElement('button');node.textContent=label;node.className=cls;node.onclick=action;return node}
 actions.append(button('Test',async()=>{result.textContent='Testing…';try{const value=await api('/api/cameras/test',{method:'POST',body:JSON.stringify(cameraFromRow(row))});result.textContent='Reachable in '+value.latency_ms+' ms'+(value.model_id?' • model ID '+value.model_id:' • version inquiry unsupported');result.className='result ok'}catch(error){result.textContent='Test failed: '+error.message;result.className='result bad'}}));
 actions.append(button('Up',()=>{const previous=row.previousElementSibling;if(previous){row.parentNode.insertBefore(row,previous);markDirty()}}));
 actions.append(button('Down',()=>{const next=row.nextElementSibling;if(next){row.parentNode.insertBefore(next,row);markDirty()}}));
 actions.append(button('Remove',()=>{row.remove();markDirty()},'danger'));row.append(actions,health,result);return row}
-function addCamera(camera={name:'New camera',model:'',host:'',protocol:'tcp',port:5678}){$('cameras').append(cameraRow(camera));markDirty()}
+function addCamera(camera={name:'New camera',model:'',host:'',protocol:'visca-ip',port:52381}){$('cameras').append(cameraRow(camera));markDirty()}
 function renderConfig(config){$('cameras').replaceChildren(...config.cameras.map(cameraRow));$('maxSpeed').value=config.max_speed;$('deadzone').value=config.deadzone;$('zoomSpeed').value=config.zoom_speed;$('yButtonZoomSpeedUp').checked=config.controls?.y_button_zoom_speed_up??false;$('deckBrightness').value=config.streamdeck?.brightness??35;$('deckEnabled').checked=config.streamdeck?.enabled??true;dirty=false}
 function buildConfig(){return{cameras:[...$('cameras').children].map(cameraFromRow),max_speed:Number($('maxSpeed').value),deadzone:Number($('deadzone').value),zoom_speed:Number($('zoomSpeed').value),controls:{y_button_zoom_speed_up:$('yButtonZoomSpeedUp').checked},streamdeck:{enabled:$('deckEnabled').checked,brightness:Number($('deckBrightness').value)}}}
 function renderControllers(data){const items=[];if(data.state.controller?.connected)items.push('Active: '+data.state.controller.name+(data.state.controller.wireless?' (wireless)':''));for(const pad of data.controllers)items.push(pad.name);$('controller').replaceChildren(...(items.length?items:['No controller connected']).map(value=>text('div',value)));const d=data.state.streamdeck||{};const deckClass=!d.enabled?'muted':d.connected?'ok':'bad';const library=d.library_available==null?'unknown':d.library_available?'available':'unavailable';$('streamdeck').replaceChildren(text('div',(d.enabled?'Enabled':'Disabled')+' • '+(d.connected?'Connected':'Disconnected'),deckClass),text('div','Library '+library+' • Device '+(d.device||'—')+' • keys '+(d.key_count||0)+' • brightness '+(d.brightness??'—')),text('div','Last render '+(d.last_render_at?new Date(d.last_render_at*1000).toLocaleString():'—')+' • last event '+(d.last_event_at?new Date(d.last_event_at*1000).toLocaleString():'—')),text('div','Camera '+(d.camera_name||'—')+' • save armed '+(d.save_armed?'yes':'no')),text('div','Last error '+(d.last_error||'none'),d.last_error?'bad':'ok'))}

@@ -55,6 +55,7 @@ import json
 import queue
 from pathlib import Path
 from ptz_config import load_config
+from visca_ip import DEFAULT_TRANSPORT
 from zoom_control import ZoomCommandState, next_zoom_command
 from input_control import (
     ButtonEdges,
@@ -74,6 +75,7 @@ from oled_status import OledStatus
 from streamdeck_control import (
     ActionKind,
     DeckAction,
+    FOCUS_TOGGLE,
     StreamDeckController,
     resolve_deck_action,
 )
@@ -93,7 +95,7 @@ def parse_cams(status: OledStatus | None = None) -> list[tuple[str, str, int]]:
         proto = "tcp"
         port = None
         parts = entry.split(":")
-        if parts[0].lower() in ("tcp", "udp"):
+        if parts[0].lower() in ("tcp", "udp", "visca-ip"):
             proto = parts[0].lower()
             parts = parts[1:]
         if not parts:
@@ -137,7 +139,7 @@ def parse_cams(status: OledStatus | None = None) -> list[tuple[str, str, int]]:
                     status.error("Bad PTZ_CAMS port")
                 continue
         if port is None:
-            port = 5678 if proto == "tcp" else 1259
+            port = 5678 if proto == "tcp" else (52381 if proto == "visca-ip" else 1259)
         cams.append((ip, proto, port))
     if not cams:
         fallback = ("192.168.1.150", "tcp", 5678)
@@ -363,7 +365,9 @@ def send(pkt, cam, label: str | None = None):
             )
             last_send_log = now
     try:
-        if proto == "udp":
+        if proto == "visca-ip":
+            DEFAULT_TRANSPORT.send(ip, port, pkt)
+        elif proto == "udp":
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.sendto(pkt, (ip, port))
         else:
@@ -407,6 +411,8 @@ def visca_move(x, y, cam):
     elif y < -deadzone:
         tilt_dir = 0x02
         tilt_speed = speed(y)
+    if cam[1] == "visca-ip":
+        tilt_speed = min(tilt_speed, 0x12)
 
     command = (pan_speed, tilt_speed, pan_dir, tilt_dir)
     if motion_state.move_changed(command, cam[1], UDP_STOP_PACKETS):
@@ -435,7 +441,14 @@ def focus(direction, cam):         # direction: 1 far, -1 near, 0 stop
     send(b"\x81\x01\x04\x08" + cmd + b"\xFF", cam, "focus")
 
 def autofocus(cam):
-    send(b"\x81\x01\x04\x18\x01\xFF", cam, "autofocus")
+    send(b"\x81\x01\x04\x38\x02\xFF", cam, "focus-auto")
+
+
+def toggle_focus_mode(cam):
+    """Toggle camera focus mode; display is updated only by inquiry response."""
+    sent = send(FOCUS_TOGGLE, cam, "focus-toggle")
+    if sent and _streamdeck:
+        _streamdeck.refresh_telemetry()
 
 
 def stop_all_motion(cam):
@@ -640,7 +653,7 @@ while running:
         focus(focus_cmd, cam)
 
     if "LS" in edges:                       # left stick click
-        autofocus(cam)
+        toggle_focus_mode(cam)
 
     rt = (js.get_axis(4) + 1) / 2  # right trigger (0..1)
     lt = (js.get_axis(5) + 1) / 2  # left trigger (0..1)

@@ -16,6 +16,7 @@ from enum import Enum
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+from visca_ip import DEFAULT_TRANSPORT
 
 
 class ActionKind(str, Enum):
@@ -140,21 +141,64 @@ class ThumbnailStore:
 
 def parse_visca_telemetry(response: bytes) -> dict:
     """Parse common VISCA inquiry payloads when cameras support them."""
-    if not response or response[0] & 0xF0 != 0x90:
+    if (
+        not response
+        or len(response) < 4
+        or response[0] & 0xF0 != 0x90
+        or response[1] != 0x50
+        or response[-1] != 0xFF
+    ):
         return {}
-    values = {}
-    if len(response) >= 5 and response[1] == 0x50:
-        raw = response[2:-1]
-        values["value"] = raw.hex()
-    return values
+    return {"value": response[2:-1].hex()}
 
 
 def telemetry_mode(label: str, raw: str) -> str:
     maps = {
         "wb_mode": {"00": "Auto", "01": "Indoor", "02": "Outdoor", "03": "OnePush", "05": "Manual", "20": "ColorTemp"},
         "ae_mode": {"00": "Auto", "03": "Manual", "0a": "SAE", "0b": "AAE", "0d": "Bright"},
+        "focus_mode": {"02": "Auto", "03": "Manual"},
     }
     return maps.get(label, {}).get(raw.lower(), raw)
+
+
+def recv_visca_frame(sock, limit=256) -> bytes:
+    """Read one VISCA frame, tolerating fragmented/coalesced TCP data."""
+    data = bytearray()
+    while len(data) < limit:
+        chunk = sock.recv(min(64, limit - len(data)))
+        if not chunk:
+            break
+        data.extend(chunk)
+        while 0xFF in data:
+            end = data.index(0xFF) + 1
+            frame, data = bytes(data[:end]), data[end:]
+            if len(frame) >= 4 and frame[0] & 0xF0 == 0x90 and frame[1] == 0x50:
+                return frame
+    return bytes(data)
+
+
+def poll_focus_mode(camera, timeout=0.25) -> str | None:
+    host, proto, port = camera
+    try:
+        if proto.lower() == "visca-ip":
+            response = DEFAULT_TRANSPORT.request(host, port, inquiry_packet("focus_mode"), timeout=timeout, inquiry=True)
+        elif proto.lower() == "udp":
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.settimeout(timeout)
+                sock.connect((host, port))
+                sock.send(inquiry_packet("focus_mode"))
+                response = sock.recv(64)
+        else:
+            with socket.create_connection((host, port), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                sock.sendall(inquiry_packet("focus_mode"))
+                response = recv_visca_frame(sock)
+        parsed = parse_visca_telemetry(response)
+        if not parsed or parsed["value"] not in ("02", "03"):
+            return None
+        return telemetry_mode("focus_mode", parsed["value"])
+    except OSError:
+        return None
 
 
 def camera_label_lines(name: str, max_chars: int = 10) -> list[str]:
@@ -179,7 +223,11 @@ def status_key_lines(
     if key == 0:
         return [f"Cam {index + 1}/{total}", *camera_label_lines(name)]
     if key == 5:
-        return [f"PT {max_speed}", f"Zoom {zoom_speed}"]
+        return [
+            f"PT {max_speed}",
+            f"Zoom {zoom_speed}",
+            f"AF {telemetry.get('focus_mode', '-')}",
+        ]
     if key == 10:
         host = camera[0] if isinstance(camera, tuple) else str(camera or "")
         return [
@@ -192,6 +240,8 @@ def status_key_lines(
 
 WB_INQUIRY = b"\x81\x09\x04\x35\xff"
 AE_INQUIRY = b"\x81\x09\x04\x39\xff"
+FOCUS_INQUIRY = b"\x81\x09\x04\x38\xff"
+FOCUS_TOGGLE = b"\x81\x01\x04\x38\x10\xff"
 
 
 def inquiry_packet(name: str) -> bytes:
@@ -199,26 +249,36 @@ def inquiry_packet(name: str) -> bytes:
         return WB_INQUIRY
     if name == "ae_mode":
         return AE_INQUIRY
+    if name == "focus_mode":
+        return FOCUS_INQUIRY
     raise ValueError("unsupported inquiry")
 
 
 def poll_visca_telemetry(camera, timeout=0.25) -> dict:
-    """Best-effort TCP inquiries; UDP cameras are intentionally skipped."""
+    """Best-effort VISCA inquiries over TCP or UDP."""
     host, proto, port = camera
-    if proto.lower() != "tcp":
-        return {}
     result = {}
-    try:
-        for name in ("wb_mode", "ae_mode"):
-            with socket.create_connection((host, port), timeout=timeout) as sock:
-                sock.settimeout(timeout)
-                sock.sendall(inquiry_packet(name))
-                response = sock.recv(64)
+    for name in ("wb_mode", "ae_mode", "focus_mode"):
+        try:
+            if proto.lower() == "visca-ip":
+                response = DEFAULT_TRANSPORT.request(host, port, inquiry_packet(name), timeout=timeout, inquiry=True)
+            elif proto.lower() == "udp":
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.settimeout(timeout)
+                    sock.connect((host, port))
+                    sock.send(inquiry_packet(name))
+                    response = sock.recv(64)
+            else:
+                with socket.create_connection((host, port), timeout=timeout) as sock:
+                    sock.settimeout(timeout)
+                    sock.sendall(inquiry_packet(name))
+                    response = recv_visca_frame(sock)
             parsed = parse_visca_telemetry(response)
             if parsed:
-                result[name] = telemetry_mode(name, parsed.get("value", ""))
-    except OSError:
-        return result
+                if name != "focus_mode" or parsed.get("value") in ("02", "03"):
+                    result[name] = telemetry_mode(name, parsed.get("value", ""))
+        except OSError:
+            continue
     return result
 
 
@@ -267,6 +327,8 @@ class StreamDeckController:
         self._telemetry_camera = None
         self._telemetry_thread = None
         self.telemetry_interval = 5.0
+        self._telemetry_generation = 0
+        self._telemetry_poll_lock = threading.Lock()
 
     def configure(self, enabled=True, brightness=35):
         with self._device_lock:
@@ -296,8 +358,6 @@ class StreamDeckController:
 
     def capture_thumbnail(self, camera, preset):
         """Capture asynchronously; network failures never affect controls."""
-        with self._lock:
-            self._camera_host = camera[0] if isinstance(camera, tuple) else str(camera)
         reservation = self._thumbnails.reserve(camera, preset)
         threading.Thread(target=self._capture_thumbnail, args=(camera, preset, reservation), daemon=True).start()
 
@@ -336,23 +396,68 @@ class StreamDeckController:
                 return
             self._telemetry_camera = camera
             self._telemetry = {}
+            self._telemetry_generation += 1
         if self._telemetry_thread is None:
             self._telemetry_thread = threading.Thread(target=self._telemetry_loop, daemon=True)
             self._telemetry_thread.start()
 
-    def _poll_telemetry_once(self):
+    def _poll_telemetry_once(self, expected_camera=None, expected_generation=None):
+        with self._telemetry_poll_lock:
+            self._poll_telemetry_serial(expected_camera, expected_generation)
+
+    def _poll_telemetry_serial(self, expected_camera=None, expected_generation=None):
         with self._lock:
             camera = self._telemetry_camera
-        if not camera:
+            generation = self._telemetry_generation
+        if not camera or (expected_camera is not None and camera != expected_camera):
+            return
+        if expected_generation is not None and generation != expected_generation:
             return
         values = poll_visca_telemetry(camera)
         with self._lock:
-            if camera != self._telemetry_camera:
+            if (camera != self._telemetry_camera or
+                    generation != self._telemetry_generation):
                 return
             changed = values != self._telemetry
             self._telemetry = values
         if changed:
             self._render()
+
+    def refresh_telemetry(self, delay=0.08):
+        """Queue a delayed, bounded inquiry (used after focus-mode toggles)."""
+        if self._stop.is_set():
+            return
+        with self._lock:
+            camera = self._telemetry_camera
+            self._telemetry_generation += 1
+            generation = self._telemetry_generation
+        if not camera:
+            return
+
+        def refresh():
+            if self._stop.wait(max(0.0, float(delay))):
+                return
+            observed = []
+            for retry_delay in (0.0, 0.12, 0.25):
+                if retry_delay and self._stop.wait(retry_delay):
+                    return
+                with self._telemetry_poll_lock:
+                    mode = poll_focus_mode(camera)
+                if mode is None:
+                    continue
+                observed.append(mode)
+                if len(observed) < 2 or observed[-1] != observed[-2]:
+                    continue
+                with self._lock:
+                    if (camera != self._telemetry_camera or
+                            generation != self._telemetry_generation):
+                        return
+                    self._telemetry["focus_mode"] = mode
+                self._render()
+                return
+            return
+
+        threading.Thread(target=refresh, name="streamdeck-refresh", daemon=True).start()
 
     def _telemetry_loop(self):
         while not self._stop.wait(self.telemetry_interval):

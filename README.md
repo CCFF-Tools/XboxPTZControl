@@ -41,7 +41,23 @@ Camera addresses can be changed by editing the `CAMS` array at the top of `insta
 PTZ_CAMS=tcp:192.168.10.44,udp:192.168.10.54 python3 ~/ptzpad.py
 ```
 
-The installer seeds `/etc/default/ptzpad` with the current `CAMS` values, and the systemd service (running as the invoking non-root user) reads `PTZ_CAMS` from that environment file on startup. A shell `export` affects only commands launched from that shell; edit `/etc/default/ptzpad` to persist service settings.
+The installer seeds `/etc/default/ptzpad` with the current `CAMS` values, and the systemd service (running as the invoking non-root user) reads `PTZ_CAMS` from that environment file on startup. A shell `export` affects only commands launched from that shell; edit `/etc/default/ptzpad` to persist service settings. For Vizrt PTZ3 UHD PLUS, select the `visca-ip` protocol (UDP port 52381 by default); legacy `tcp` (5678) and raw `udp` (1259) remain supported.
+
+### Vizrt PTZ3 UHD PLUS (three-camera example)
+
+These are placeholders, not confirmed available reservations; replace them after assigning DHCP reservations or static addresses:
+
+```json
+{"cameras":[
+  {"name":"Vizrt left","model":"PTZ3 UHD PLUS","host":"192.168.10.101","protocol":"visca-ip","port":52381},
+  {"name":"Vizrt center","model":"PTZ3 UHD PLUS","host":"192.168.10.102","protocol":"visca-ip","port":52381},
+  {"name":"Vizrt right","model":"PTZ3 UHD PLUS","host":"192.168.10.103","protocol":"visca-ip","port":52381}
+]}
+```
+
+Commission each camera on the same wired LAN: enable **VISCA OVER IP** in the camera menu, confirm the chosen address and UDP 52381 reachability, test from the dashboard, and verify pan/tilt/zoom and stop behavior one camera at a time. See the [Vizrt PTZ3 UHD PLUS User Guide](https://downloads.ndi.tv/Firmware/Vizrt%20PTZ3%20UHD%20Plus/Viz%20PTZ3%20PLUS%20User%20Guide.pdf), pages 52–54.
+
+VISCA-IP command transport is best-effort and does not wait for an acknowledgement; inquiries and dashboard tests may wait for a reply.
 
 Hardware you need:
 
@@ -61,6 +77,8 @@ Run the standalone diagnostic to capture repeated camera snapshots without a Str
 python3 ~/snapshot_diagnostic.py --camera-index 1 --count 5 --interval 2
 ```
 
+For a three-camera installation, repeat with `--camera-index 1`, `2`, and `3` (indices are one-based). Change the scene during each run and inspect each generated gallery. Then save a distinct preset thumbnail on each camera: switch cameras on the deck, arm **Save**, press the same preset slot, and confirm the displayed image remains camera-specific after switching away and back. Recall that slot normally and verify recall does not replace the saved thumbnail. Repeat after restarting the bridge to confirm persistence.
+
 Use `--camera 192.168.10.44` or `--output /tmp/ptz-check` to override selection/output. The tool saves numbered images, response headers, SHA-256 metadata, and an escaped `index.html` gallery. Change the camera scene during the run; duplicate hashes produce a WARN (capture failures return nonzero). It never starts a server; optionally inspect the gallery with `python3 -m http.server --directory <output>`.
 
 On Raspberry Pi OS Bookworm, the installer prefers Debian's `python3-elgato-streamdeck` package and verifies `import StreamDeck` with the service interpreter. On older Bullseye images where that package is unavailable, it falls back to the `streamdeck` Python package via pip. It also installs `libhidapi-libusb0` and a scoped udev rule for Elgato's vendor ID (`0fd9`) granting the existing `input` group access. If installation/import fails, the bridge still starts without Stream Deck support.
@@ -70,7 +88,7 @@ The first detected visual deck is used. Target a model with at least four keys (
 | Keys | Action |
 |---|---|
 | 0 (top-left) | Selected camera index/name; press to cycle to the next camera |
-| 5 (middle-left) | Live pan/tilt and zoom speeds |
+| 5 (middle-left) | Live pan/tilt, zoom speed, and confirmed focus mode |
 | 10 (bottom-left) | Camera address, white balance, and exposure mode |
 | 4 (top-right) | Toggle **Save** mode |
 | 1–3, 6–9, 11–14 | Presets 1–11 (normal press recalls; Save armed stores then disarms) |
@@ -79,9 +97,10 @@ Other supported deck sizes keep the legacy adaptive layout: keys 0, 1, and 2 are
 
 The display shows the selected camera index/name and armed state. Presets use VISCA memory commands and are stored in the camera itself; available slot count and behavior are camera/model dependent. Troubleshoot with `journalctl -u ptzpad -f`, `lsusb`, and `id -nG` (the latter must include `input`).
 
-The dashboard Stream Deck card reports package/driver availability, connection and key count, brightness, last event/render times, selected camera, Save arming, and the latest error. It also polls active TCP cameras at low rate for WB and AE mode; unsupported or UDP cameras are tolerated. On the Standard deck these values appear in the bottom-left status key. Enabled and brightness are saved in the nested `streamdeck` config object and hot-reload without restarting the service. Stream Deck input is independent of the Xbox controller: camera selection and presets remain available while the joystick is disconnected. If a connected deck remains on its factory logo, inspect the card and `journalctl -u ptzpad`; then recover with `sudo apt update`, `sudo apt install -y python3-elgato-streamdeck`, and `sudo systemctl restart ptzpad` (or rerun the installer), and replug the deck. The dashboard Library status should become available; also confirm `input` group membership and the udev rule.
+The dashboard Stream Deck card reports package/driver availability, connection and key count, brightness, last event/render times, selected camera, Save arming, and the latest error. It polls active cameras at low rate for WB, AE, and focus mode; TCP and UDP inquiries are best effort, and unsupported or failing cameras display `-` (never an unconfirmed desired state). On the Standard deck these values appear in the status keys. Enabled and brightness are saved in the nested `streamdeck` config object and hot-reload without restarting the service. Stream Deck input is independent of the Xbox controller: camera selection and presets remain available while the joystick is disconnected. If a connected deck remains on its factory logo, inspect the card and `journalctl -u ptzpad`; then recover with `sudo apt update`, `sudo apt install -y python3-elgato-streamdeck`, and `sudo systemctl restart ptzpad` (or rerun the installer), and replug the deck. The dashboard Library status should become available; also confirm `input` group membership and the udev rule.
 
 Preset thumbnails intentionally perform two cache-busted snapshot requests, using the second settled frame.
+They currently use unauthenticated HTTP on port 80 at `/snapshot.jpg`; the Vizrt manual does not document that endpoint. If a camera returns unavailable, unauthorized, or invalid-image errors, thumbnail capture is not yet verified for that hardware even though VISCA preset save/recall can still work. Confirm the endpoint and any authentication requirement on the physical cameras before relying on thumbnails.
 
 ## OLED status display
 
@@ -115,7 +134,7 @@ For example, when using a software I2C overlay on GPIO 23/24 configured as bus 3
 |-------|--------|
 | Right stick | Pan / tilt (speed scales with a cubic curve for a smoother ramp) |
 | Left stick up/down | Focus far/near (medium deadzone) |
-| Left stick click | One-time autofocus |
+| Left stick click | Toggle camera focus Auto/Manual; the deck shows mode only after a confirmed inquiry response |
 | RT | Zoom in (both protocols start on direction changes; release sends 3 stops) |
 | LT | Zoom out (both protocols start on direction changes; release sends 3 stops) |
 | A | Cycle to next camera |

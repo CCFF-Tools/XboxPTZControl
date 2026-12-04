@@ -10,6 +10,7 @@ from unittest.mock import patch
 from streamdeck_control import (
     ActionKind,
     DeckAction,
+    parse_visca_telemetry,
     StreamDeckController,
     ThumbnailStore,
     camera_label_lines,
@@ -23,6 +24,10 @@ from streamdeck_control import (
 
 
 class StreamDeckControlTests(unittest.TestCase):
+    def test_visca_ip_tilt_speed_is_clamped_to_18(self):
+        source = Path(__file__).parents[1].joinpath("ptzpad.py").read_text()
+        self.assertIn('if cam[1] == "visca-ip":\n        tilt_speed = min(tilt_speed, 0x12)', source)
+
     def test_key_mapping_adapts_to_key_count(self):
         self.assertEqual(map_key_action(0, 6).kind, ActionKind.PREVIOUS_CAMERA)
         self.assertEqual(map_key_action(1, 6).kind, ActionKind.NEXT_CAMERA)
@@ -263,6 +268,135 @@ class StreamDeckControlTests(unittest.TestCase):
                 second,
             )
 
+    def test_three_visca_ip_cameras_isolate_same_preset_and_use_http_80(self):
+        class Responses:
+            def __init__(self, payloads):
+                self.payloads = iter(payloads)
+                self.requests = []
+
+            def open(self, request, timeout):
+                self.requests.append(request)
+                payload = next(self.payloads)
+
+                class Response:
+                    headers = {"Content-Type": "image/jpeg"}
+                    def __enter__(self): return self
+                    def __exit__(self, *_): return False
+                    def read(self, _): return payload
+
+                return Response()
+
+        cameras = [
+            (f"192.168.10.{index}", "visca-ip", 52381)
+            for index in (101, 102, 103)
+        ]
+        frames = [
+            b"\xff\xd8" + bytes([index]) * 20 + b"\xff\xd9"
+            for index in range(1, 7)
+        ]
+        opener = Responses(frames)
+        with tempfile.TemporaryDirectory() as root, patch(
+            "streamdeck_control.build_opener", return_value=opener
+        ):
+            store = ThumbnailStore(root, sleeper=lambda _: None)
+            for camera in cameras:
+                store.capture(camera, 4)
+            paths = [store.path(camera, 4) for camera in cameras]
+            self.assertEqual(len(set(paths)), 3)
+            self.assertEqual([path.read_bytes() for path in paths], frames[1::2])
+        self.assertEqual(len(opener.requests), 6)
+        for request in opener.requests:
+            self.assertTrue(request.full_url.startswith("http://192.168.10."))
+            self.assertIn("/snapshot.jpg?", request.full_url)
+            self.assertNotIn(":52381", request.full_url)
+
+    def test_failed_capture_preserves_existing_camera_thumbnail(self):
+        cameras = [
+            ("192.168.10.101", "visca-ip", 52381),
+            ("192.168.10.102", "visca-ip", 52381),
+        ]
+        good = b"\xff\xd8" + b"existing-image" * 2 + b"\xff\xd9"
+        with tempfile.TemporaryDirectory() as root:
+            store = ThumbnailStore(root, sleeper=lambda _: None)
+            for camera in cameras:
+                target = store.path(camera, 2)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(good + camera[0].encode())
+            before = [store.path(camera, 2).read_bytes() for camera in cameras]
+            with patch("streamdeck_control.build_opener", side_effect=OSError("no snapshot")):
+                with self.assertRaises(OSError):
+                    store.capture(cameras[0], 2)
+            self.assertEqual(
+                [store.path(camera, 2).read_bytes() for camera in cameras],
+                before,
+            )
+
+    def test_switching_between_three_cameras_renders_each_thumbnail(self):
+        try:
+            from PIL import Image
+        except ImportError:
+            self.skipTest("Pillow is unavailable in this environment")
+
+        class Helper:
+            @staticmethod
+            def create_key_image(_deck): return Image.new("RGB", (32, 32))
+            @staticmethod
+            def to_native_key_format(_deck, image): return image.getpixel((1, 1))
+
+        class Deck:
+            def __init__(self): self.images = {}
+            def key_count(self): return 15
+            def set_key_image(self, key, image): self.images[key] = image
+
+        streamdeck_module = types.ModuleType("StreamDeck")
+        helpers_module = types.ModuleType("StreamDeck.ImageHelpers")
+        helpers_module.PILHelper = Helper
+        streamdeck_module.ImageHelpers = helpers_module
+        cameras = [
+            (f"192.168.10.{index}", "visca-ip", 52381)
+            for index in (101, 102, 103)
+        ]
+        colors = [(220, 10, 10), (10, 220, 10), (10, 10, 220)]
+        with tempfile.TemporaryDirectory() as root, patch.dict(
+            sys.modules,
+            {"StreamDeck": streamdeck_module, "StreamDeck.ImageHelpers": helpers_module},
+        ):
+            controller = StreamDeckController(queue.Queue())
+            controller._thumbnails = ThumbnailStore(root)
+            deck = Deck()
+            controller._deck = deck
+            for camera, color in zip(cameras, colors):
+                target = controller._thumbnails.path(camera, 1)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (32, 32), color).save(target, format="PNG")
+            observed = []
+            for index, camera in enumerate(cameras):
+                controller.update(index, f"Camera {index + 1}", 3, False, camera)
+                observed.append(deck.images[1])
+            controller.close()
+        self.assertEqual(observed, colors)
+
+    def test_save_capture_keeps_selected_camera_tuple_and_recall_does_not_capture(self):
+        controller = StreamDeckController(queue.Queue())
+        camera = ("192.168.10.102", "visca-ip", 52381)
+        controller.update(1, "Camera 2", 3, False, camera)
+        with patch.object(controller, "_capture_thumbnail") as capture:
+            controller.capture_thumbnail(camera, 7)
+        self.assertEqual(controller._camera_host, camera)
+        capture.assert_called_once()
+        armed, _, label = resolve_deck_action(DeckAction(ActionKind.PRESET, 7), False)
+        self.assertFalse(armed)
+        self.assertEqual(label, "preset-recall")
+        self.assertEqual(capture.call_count, 1)
+        source = Path(__file__).parents[1].joinpath("ptzpad.py").read_text()
+        action_loop = source[
+            source.index("def process_streamdeck_actions"):
+            source.index("def _update_streamdeck")
+        ]
+        self.assertIn('label == "preset-set"', action_loop)
+        self.assertIn("_streamdeck.capture_thumbnail(CAMS[cur], action.preset)", action_loop)
+        self.assertNotIn('label == "preset-recall" and _streamdeck', action_loop)
+
     def test_telemetry_worker_wiring_and_render_surface(self):
         from unittest.mock import patch
         controller = StreamDeckController(queue.Queue())
@@ -273,13 +407,120 @@ class StreamDeckControlTests(unittest.TestCase):
         controller.close()
 
     def test_telemetry_mode_labels(self):
-        from streamdeck_control import telemetry_mode
+        from streamdeck_control import telemetry_mode, inquiry_packet, FOCUS_INQUIRY, FOCUS_TOGGLE
         self.assertEqual(telemetry_mode("wb_mode", "00"), "Auto")
         self.assertEqual(telemetry_mode("wb_mode", "05"), "Manual")
         self.assertEqual(telemetry_mode("wb_mode", "20"), "ColorTemp")
         self.assertEqual(telemetry_mode("ae_mode", "0a"), "SAE")
         self.assertEqual(telemetry_mode("ae_mode", "0d"), "Bright")
         self.assertEqual(telemetry_mode("ae_mode", "ff"), "ff")
+        self.assertEqual(telemetry_mode("focus_mode", "02"), "Auto")
+        self.assertEqual(telemetry_mode("focus_mode", "03"), "Manual")
+        self.assertEqual(inquiry_packet("focus_mode"), FOCUS_INQUIRY)
+        self.assertEqual(FOCUS_TOGGLE, b"\x81\x01\x04\x38\x10\xff")
+
+    def test_focus_response_parser_accepts_single_byte_modes(self):
+        self.assertEqual(parse_visca_telemetry(b"\x90\x50\x02\xff"), {"value": "02"})
+        self.assertEqual(parse_visca_telemetry(b"\x90\x50\x03\xff"), {"value": "03"})
+        self.assertEqual(parse_visca_telemetry(b"\x90\x50\x02"), {})
+        self.assertEqual(parse_visca_telemetry(b"\x90\x41\x02\xff"), {})
+        self.assertEqual(parse_visca_telemetry(b"\x90\x50\x02\x00"), {})
+        self.assertEqual(parse_visca_telemetry(b"\x90\x50\x7f\xff"), {"value": "7f"})
+
+    def test_visca_frame_reader_handles_fragmented_and_coalesced(self):
+        from streamdeck_control import recv_visca_frame
+
+        class Socket:
+            def __init__(self, chunks): self.chunks = iter(chunks)
+            def recv(self, _): return next(self.chunks, b"")
+
+        self.assertEqual(
+            recv_visca_frame(Socket([b"\x90\x50", b"\x03", b"\xff"])),
+            b"\x90\x50\x03\xff",
+        )
+        self.assertEqual(
+            recv_visca_frame(Socket([b"\x90\x41\xff\x90\x50\x02\xff"])),
+            b"\x90\x50\x02\xff",
+        )
+        self.assertEqual(recv_visca_frame(Socket([b"\x90\x50\x02"])), b"\x90\x50\x02")
+
+    def _run_focus_refresh(self, baseline, responses):
+        controller = StreamDeckController(queue.Queue())
+        controller.set_telemetry_camera(("camera", "tcp", 5678))
+        with controller._lock:
+            controller._telemetry = {} if baseline is None else {"focus_mode": baseline}
+        with patch("streamdeck_control.poll_focus_mode", side_effect=responses):
+            controller.refresh_telemetry(delay=0)
+            import time; time.sleep(0.45)
+        result = controller.snapshot()["telemetry"].get("focus_mode")
+        controller.close()
+        return result
+
+    def test_refresh_known_baseline_settles_before_commit(self):
+        self.assertEqual(self._run_focus_refresh("Auto", ["Auto", "Manual", "Manual"]), "Manual")
+        self.assertEqual(self._run_focus_refresh("Auto", ["Auto", "Auto", "Auto"]), "Auto")
+
+    def test_refresh_unknown_baseline_requires_settled_response(self):
+        self.assertEqual(self._run_focus_refresh(None, ["Auto", "Manual", "Manual"]), "Manual")
+        self.assertIsNone(self._run_focus_refresh(None, ["Auto", "Manual", "Auto"]))
+
+    def test_refresh_rapid_double_toggle_settles_latest_mode(self):
+        self.assertEqual(self._run_focus_refresh("Auto", ["Manual", "Auto", "Auto"]), "Auto")
+
+    def test_refresh_stale_generation_does_not_commit(self):
+        controller = StreamDeckController(queue.Queue())
+        controller.set_telemetry_camera(("old", "tcp", 1))
+        with patch("streamdeck_control.poll_focus_mode", return_value="Manual"):
+            controller.refresh_telemetry(delay=0.05)
+            controller.set_telemetry_camera(("new", "tcp", 2))
+            import time; time.sleep(0.15)
+        self.assertNotIn("focus_mode", controller.snapshot()["telemetry"])
+        controller.close()
+
+    def test_udp_poll_uses_connected_socket(self):
+        import streamdeck_control
+        class Datagram:
+            def __init__(self): self.connected = False
+            def __enter__(self): return self
+            def __exit__(self, *_): return False
+            def settimeout(self, _): pass
+            def connect(self, address): self.connected = True; self.address = address
+            def send(self, packet): self.packet = packet
+            def recv(self, _):
+                assert self.connected
+                return b"\x90\x50\x03\xff"
+        fake = Datagram()
+        with patch.object(streamdeck_control.socket, "socket", return_value=fake):
+            self.assertEqual(streamdeck_control.poll_focus_mode(("camera", "udp", 1259)), "Manual")
+        self.assertTrue(fake.connected)
+
+    def test_focus_inquiry_survives_other_inquiry_failure(self):
+        from streamdeck_control import poll_visca_telemetry
+
+        class FakeSocket:
+            def __init__(self, response):
+                self.response = response
+            def __enter__(self):
+                return self
+            def __exit__(self, *_):
+                return False
+            def settimeout(self, _):
+                pass
+            def sendall(self, packet):
+                self.packet = packet
+                if packet.endswith(b"\x35\xff"):
+                    raise OSError("unsupported")
+            def recv(self, _):
+                if self.packet.endswith(b"\x39\xff"):
+                    return b"\x90\x50\x0a\xff"
+                return b"\x90\x50\x03\xff"
+
+        def connect(_address, timeout=None):
+            return FakeSocket(None)
+
+        with patch("streamdeck_control.socket.create_connection", side_effect=connect):
+            values = poll_visca_telemetry(("camera", "tcp", 5678))
+        self.assertEqual(values["focus_mode"], "Manual")
 
     def test_camera_label_layout_preserves_full_ipv4(self):
         lines = camera_label_lines("192.168.10.44")
@@ -321,8 +562,12 @@ class StreamDeckControlTests(unittest.TestCase):
         )
         self.assertEqual(
             status_key_lines(5, 1, 3, "Camera", camera, 18, 5, telemetry),
-            ["PT 18", "Zoom 5"],
+            ["PT 18", "Zoom 5", "AF -"],
         )
+        self.assertEqual(status_key_lines(5, 1, 3, "Camera", camera, 18, 5,
+                                          {"focus_mode": "Auto"})[-1], "AF Auto")
+        self.assertEqual(status_key_lines(5, 1, 3, "Camera", camera, 18, 5,
+                                          {"focus_mode": "Manual"})[-1], "AF Manual")
         bottom = status_key_lines(
             10,
             1,

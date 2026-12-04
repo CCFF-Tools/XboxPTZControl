@@ -23,6 +23,10 @@ class ConfigTests(unittest.TestCase):
         cfg = load_config({"PTZPAD_CONFIG": "/missing/config", "PTZ_CAMS": "tcp:cam.example:5678"})
         self.assertEqual(cfg["cameras"][0]["protocol"], "tcp")
 
+    def test_visca_ip_defaults_to_vizrt_udp_port(self):
+        config = validate_config({"cameras": [{"host": "192.168.1.21", "protocol": "visca-ip"}]})
+        self.assertEqual(config["cameras"][0]["port"], 52381)
+
     def test_tuning_defaults_and_bounds(self):
         cfg = validate_config({"cameras": [{"host": "cam"}]})
         self.assertEqual((cfg["max_speed"], cfg["deadzone"], cfg["zoom_speed"]), (12, 0.15, 3))

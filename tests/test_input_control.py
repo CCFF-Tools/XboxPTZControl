@@ -67,6 +67,17 @@ class InputControlTests(unittest.TestCase):
         stops = [state.next_focus(0, "udp") for _ in range(4)]
         self.assertEqual(stops, [0, 0, 0, None])
 
+    def test_visca_ip_move_stop_retries_three_then_quiet(self):
+        state = MotionState()
+        self.assertTrue(state.move_changed((2, 2, 2, 2), "visca-ip"))
+        stops = [state.move_changed((0, 0, 3, 3), "visca-ip") for _ in range(4)]
+        self.assertEqual(stops, [True, True, True, False])
+
+    def test_visca_ip_focus_stop_retries_three_then_quiet(self):
+        state = MotionState()
+        self.assertEqual(state.next_focus(1, "visca-ip"), 1)
+        self.assertEqual([state.next_focus(0, "visca-ip") for _ in range(4)], [0, 0, 0, None])
+
     def test_tcp_focus_has_one_stop_and_no_initial_stop(self):
         state = MotionState()
         self.assertIsNone(state.next_focus(0, "tcp"))

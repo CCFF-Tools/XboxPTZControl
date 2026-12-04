@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import unittest
+import socket
 from http.client import HTTPConnection
 from threading import Thread
 from unittest.mock import patch
@@ -72,6 +73,29 @@ class DashboardHTTPTests(unittest.TestCase):
 
 
 class DashboardHelperTests(unittest.TestCase):
+    def test_empty_visca_response_is_timeout_and_probe_is_unreachable(self):
+        import ptz_dashboard
+
+        camera = {"host": "192.168.10.20", "protocol": "visca-ip", "port": 52381}
+        with patch.object(ptz_dashboard.DEFAULT_TRANSPORT, "request", return_value=b""):
+            with self.assertRaises(socket.timeout):
+                ptz_dashboard.test_camera(camera, enforce_local=False)
+        with patch.object(ptz_dashboard, "test_camera", side_effect=socket.timeout("timeout")):
+            self.assertEqual(ptz_dashboard.probe(camera), "unreachable")
+
+    def test_visca_transport_success_and_error_are_propagated(self):
+        import ptz_dashboard
+
+        camera = {"host": "192.168.10.20", "protocol": "visca-ip", "port": 52381}
+        response = bytes.fromhex("90 50 00 01 12 34 00 02 00 01 ff")
+        with patch.object(ptz_dashboard.DEFAULT_TRANSPORT, "request", return_value=response):
+            result = ptz_dashboard.test_camera(camera, enforce_local=False)
+        self.assertTrue(result["reachable"])
+        self.assertEqual(result["model_id"], "1234")
+        with patch.object(ptz_dashboard.DEFAULT_TRANSPORT, "request", side_effect=OSError("camera error")):
+            with self.assertRaises(OSError):
+                ptz_dashboard.test_camera(camera, enforce_local=False)
+
     def test_public_or_overly_broad_discovery_is_rejected(self):
         import ptz_dashboard
 

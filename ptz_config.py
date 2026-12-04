@@ -15,8 +15,8 @@ def _camera(value):
         raise ValueError("camera must be an object")
     host = str(value.get("host", "")).strip()
     proto = str(value.get("protocol", value.get("proto", "tcp"))).lower()
-    port = value.get("port", 5678 if proto == "tcp" else 1259)
-    if not host or len(host) > 253 or proto not in ("tcp", "udp"):
+    port = value.get("port", 5678 if proto == "tcp" else (52381 if proto == "visca-ip" else 1259))
+    if not host or len(host) > 253 or proto not in ("tcp", "udp", "visca-ip"):
         raise ValueError("invalid camera host or protocol")
     if not isinstance(port, int) or not 1 <= port <= 65535:
         raise ValueError("invalid camera port")
@@ -78,11 +78,11 @@ def load_config(env=None):
         cams = []
         for item in raw.split(","):
             p = item.strip().split(":")
-            proto = p[0].lower() if p and p[0].lower() in ("tcp", "udp") else "tcp"
+            proto = p[0].lower() if p and p[0].lower() in ("tcp", "udp", "visca-ip") else "tcp"
             if proto != "tcp": p = p[1:]
             elif p and p[0].lower() == "tcp": p = p[1:]
             if not p or not p[0]: continue
-            try: port = int(p[1]) if len(p) > 1 else (5678 if proto == "tcp" else 1259)
+            try: port = int(p[1]) if len(p) > 1 else (5678 if proto == "tcp" else (52381 if proto == "visca-ip" else 1259))
             except ValueError: continue
             try: cams.append(_camera({"host": p[0], "protocol": proto, "port": port}))
             except ValueError: pass

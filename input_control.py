@@ -30,7 +30,7 @@ class MotionState:
             self.last_move = command
             self.move_stop_remaining = (
                 max(0, udp_stop_packets - 1)
-                if neutral and was_active and protocol.lower() == "udp"
+                if neutral and was_active and protocol.lower() in ("udp", "visca-ip")
                 else 0
             )
             return True
@@ -59,7 +59,7 @@ class MotionState:
         self.focus_moved = direction != 0
         self.focus_stop_remaining = (
             max(0, udp_stop_packets - 1)
-            if direction == 0 and was_active and protocol.lower() == "udp"
+            if direction == 0 and was_active and protocol.lower() in ("udp", "visca-ip")
             else 0
         )
         return direction
